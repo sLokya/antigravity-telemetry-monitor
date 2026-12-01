@@ -43,8 +43,8 @@
     .task-card:hover { border-color: color-mix(in srgb, var(--hud-border) 55%, #0ea5e9 45%); }
     .task-card-running { border-color: rgba(14, 165, 233, 0.42); background: linear-gradient(90deg, rgba(14, 165, 233, 0.045) 0%, var(--hud-surface) 24%); }
     .task-card-bg { border-color: rgba(139, 92, 246, 0.44); background: linear-gradient(90deg, rgba(139, 92, 246, 0.05) 0%, var(--hud-surface) 26%); }
-    .task-kpi-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; padding: 5px 0; border-top: 1px solid var(--hud-hairline); border-bottom: 1px solid var(--hud-hairline); }
-    @container (max-width: 380px) { .task-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 10px; } }
+    .task-kpi-strip { display: grid; grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr) minmax(0, 0.85fr) minmax(0, 1.75fr); gap: 6px; padding: 5px 0; border-top: 1px solid var(--hud-hairline); border-bottom: 1px solid var(--hud-hairline); }
+    @container (max-width: 480px) { .task-kpi-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px 8px; } .task-kpi-quota { grid-column: 1 / -1; padding-top: 4px; border-top: 1px dashed var(--hud-hairline); } }
     .bg-task-tray { background: linear-gradient(135deg, rgba(99, 102, 241, 0.06) 0%, rgba(14, 165, 233, 0.03) 100%); border: 1px solid rgba(99, 102, 241, 0.25); }
     @media (prefers-reduced-motion: reduce) { .pulse-live { animation: none !important; } .hud-btn, .hud-menu-item, .task-card { transition: none !important; } }
   </style>
@@ -449,16 +449,36 @@
     }
 
     let isFetchingTelemetry = false;
+    let hasRenderedOnce = false;
     async function fetchTelemetry() {
       if (isFetchingTelemetry) return;
       isFetchingTelemetry = true;
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timerId = ctrl ? setTimeout(() => ctrl.abort(), 12000) : null;
       try {
         const fetcher = window.sidecar?.fetch || fetch;
-        const res = await fetcher('/api/telemetry', {
+        const reqInit = {
           method: 'POST',
-          body: JSON.stringify({ conversationId: window.selectedConvId || 'auto' })
-        });
-        if (!res.ok) return;
+          body: JSON.stringify({ conversationId: window.selectedConvId || 'auto' }),
+        };
+        if (ctrl) reqInit.signal = ctrl.signal;
+        const res = await fetcher('/api/telemetry', reqInit);
+        if (!res.ok) {
+          const container = document.getElementById('fleetTasksContainer');
+          if (container && !hasRenderedOnce) {
+            const isEn = typeof window.getHudLang === 'function' && window.getHudLang() === 'en';
+            const isAuth = res.status === 401 || res.status === 403;
+            const msg = isAuth
+              ? (isEn
+                  ? `Sidecar restarted and panel session token expired (HTTP ${res.status}). Please close and reopen the Telemetry HUD panel.`
+                  : `插件后台已重启，当前面板会话凭证已失效 (HTTP ${res.status})。请关闭此面板后重新打开 Telemetry HUD。`)
+              : (isEn
+                  ? `Failed to fetch telemetry (HTTP ${res.status}); retrying automatically…`
+                  : `获取监控数据失败 (HTTP ${res.status})，正在自动重试…`);
+            container.innerHTML = `<div class="kpi-tile rounded-xl p-4 text-center text-xs ${isAuth ? 'text-amber-600 dark:text-amber-400 border-amber-500/40' : 'text-rose-500 border-rose-500/40'}">${escapeHtml(msg)}</div>`;
+          }
+          return;
+        }
         const data = await res.json();
         if (data.uiVersion) {
           const prevVer = sessionStorage.getItem('agy_hud_ui_ver');
@@ -473,13 +493,15 @@
         if (typeof renderQuotaCalibration === 'function') renderQuotaCalibration(data);
         if (typeof renderPluginUpdater === 'function') renderPluginUpdater(data);
         renderFleet(data);
+        hasRenderedOnce = true;
       } catch (err) {
         console.error('Telemetry fetch error:', err);
         const container = document.getElementById('fleetTasksContainer');
-        if (container && !window.lastPayload) {
-          container.innerHTML = `<div class="text-xs text-rose-500 text-center py-4">监控数据加载/渲染异常: ${escapeHtml(err?.message || err)}</div>`;
+        if (container && !hasRenderedOnce) {
+          container.innerHTML = `<div class="kpi-tile rounded-xl p-4 text-center text-xs text-rose-500 border-rose-500/40">监控数据加载/渲染异常: ${escapeHtml(err?.message || err)}</div>`;
         }
       } finally {
+        if (timerId) clearTimeout(timerId);
         isFetchingTelemetry = false;
       }
     }

@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { FAMILY_QUOTA_STATE_FILE, getPoolRateSignature, loadQuotaRatesConfig } from './contract.mjs';
+import { FAMILY_QUOTA_STATE_FILE, loadQuotaRatesConfig, normalizePoolSnapshots } from './contract.mjs';
 
 const POOLS = ['gemini', '3p', 'codex'];
 const WINDOWS = ['fiveHour', 'weekly'];
@@ -17,13 +17,6 @@ function round2(n) {
 
 function round4(n) {
   return +Number(n).toFixed(4);
-}
-
-function readBucketPct(bucket) {
-  if (!bucket || bucket.isFallback) return null;
-  const frac = bucket?.remainingFraction;
-  if (typeof frac !== 'number' || !Number.isFinite(frac)) return null;
-  return round4(Math.min(1, Math.max(0, frac)) * 100);
 }
 
 function parseIsoMs(iso) {
@@ -45,22 +38,13 @@ function loadState(stateFile = FAMILY_QUOTA_STATE_FILE) {
     if (diskMtime >= 0) {
       const parsed = JSON.parse(readFileSync(stateFile, 'utf-8'));
       if (parsed && typeof parsed === 'object' && parsed.pools && typeof parsed.pools === 'object') {
+        if (parsed.version !== 2 || 'knownConvEst' in parsed || 'reseedPools' in parsed || 'poolRateSigs' in parsed) {
+          dirty = true;
+        }
         state = {
           _file: stateFile,
-          version: 1,
+          version: 2,
           updatedAtMs: Number(parsed.updatedAtMs) || Date.now(),
-          knownConvEst:
-            parsed.knownConvEst && typeof parsed.knownConvEst === 'object'
-              ? parsed.knownConvEst
-              : {},
-          reseedPools:
-            parsed.reseedPools && typeof parsed.reseedPools === 'object'
-              ? parsed.reseedPools
-              : {},
-          poolRateSigs:
-            parsed.poolRateSigs && typeof parsed.poolRateSigs === 'object'
-              ? parsed.poolRateSigs
-              : {},
           pools: parsed.pools,
         };
         return state;
@@ -71,11 +55,8 @@ function loadState(stateFile = FAMILY_QUOTA_STATE_FILE) {
   }
   state = {
     _file: stateFile,
-    version: 1,
+    version: 2,
     updatedAtMs: 0,
-    knownConvEst: null, // null signals uninitialized baseline
-    reseedPools: {},
-    poolRateSigs: {},
     pools: {},
   };
   return state;
@@ -98,82 +79,6 @@ function saveState(st, nowMs, force = false) {
   } catch {
     // ignore disk write errors
   }
-}
-
-function extractPoolSnapshots(quotaGroups, codexQuota) {
-  const qg = quotaGroups && typeof quotaGroups === 'object' ? quotaGroups : {};
-  return {
-    gemini: qg.gemini || null,
-    '3p': qg['3p'] || null,
-    codex: codexQuota || qg.codex || null,
-  };
-}
-
-function cloneConvEstimates(localConvEstimates) {
-  const out = {};
-  if (!localConvEstimates || typeof localConvEstimates !== 'object') return out;
-  for (const [cid, perPool] of Object.entries(localConvEstimates)) {
-    if (!perPool || typeof perPool !== 'object') continue;
-    const entry = {};
-    for (const pk of POOLS) {
-      const v = perPool[pk];
-      if (!v) continue;
-      const h5 = Number(v.h5) || 0;
-      const wk = Number(v.wk) || 0;
-      if (h5 > 0 || wk > 0) {
-        entry[pk] = { h5: round4(h5), wk: round4(wk) };
-      }
-    }
-    if (Object.keys(entry).length > 0) {
-      out[cid] = entry;
-    }
-  }
-  return out;
-}
-
-function computeLocalDeltas(st, localConvEstimates) {
-  const deltas = {};
-  for (const pk of POOLS) {
-    deltas[pk] = { fiveHour: 0, weekly: 0 };
-  }
-
-  const nextKnown = cloneConvEstimates(localConvEstimates);
-  if (st.knownConvEst === null) {
-    st.knownConvEst = nextKnown;
-    st.reseedPools = {};
-    dirty = true;
-    return { deltas, isFirstInit: true, reseededPools: new Set(POOLS) };
-  }
-
-  const reseededPools = new Set(
-    Object.keys(st.reseedPools || {}).filter((pk) => Boolean(st.reseedPools[pk]))
-  );
-
-  for (const [cid, currPools] of Object.entries(nextKnown)) {
-    const prevPools = st.knownConvEst[cid] || {};
-    for (const pk of POOLS) {
-      if (reseededPools.has(pk)) continue;
-      const c = currPools[pk];
-      if (!c) continue;
-      const p = prevPools[pk] || { h5: 0, wk: 0 };
-      if (c.h5 > p.h5) {
-        deltas[pk].fiveHour += c.h5 - p.h5;
-        dirty = true;
-      }
-      if (c.wk > p.wk) {
-        deltas[pk].weekly += c.wk - p.wk;
-        dirty = true;
-      }
-    }
-  }
-
-  // Keep memory/disk compact while retaining all currently tracked conversations
-  st.knownConvEst = nextKnown;
-  if (reseededPools.size > 0) {
-    st.reseedPools = {};
-    dirty = true;
-  }
-  return { deltas, isFirstInit: false, reseededPools };
 }
 
 function pruneRecentEvents(events, cutoffMs) {
@@ -268,25 +173,17 @@ function updateWindowState(winState, currPct, currReset, localDelta, graceSeedPc
 export function updateFamilyQuotaTracker({
   quotaGroups = null,
   codexQuota = null,
-  localConvEstimates = {},
+  localDeltas = {},
+  skipPools = new Set(),
   recentLocalSpendByPool = null,
   nowMs = Date.now(),
   stateFile = FAMILY_QUOTA_STATE_FILE,
 } = {}) {
+  const skip = skipPools instanceof Set ? skipPools : new Set(Array.isArray(skipPools) ? skipPools : []);
   const ratesCfg = loadQuotaRatesConfig(nowMs);
   const cfg = ratesCfg.familyDetection;
   const st = loadState(stateFile);
-  if (!st.poolRateSigs || typeof st.poolRateSigs !== 'object') st.poolRateSigs = {};
-  for (const pk of POOLS) {
-    const sig = getPoolRateSignature(pk, ratesCfg);
-    if (st.poolRateSigs[pk] !== sig) {
-      if (st.knownConvEst !== null) st.reseedPools = { ...(st.reseedPools || {}), [pk]: true };
-      st.poolRateSigs[pk] = sig;
-      dirty = true;
-    }
-  }
-  const snapshots = extractPoolSnapshots(quotaGroups, codexQuota);
-  const { deltas, isFirstInit, reseededPools } = computeLocalDeltas(st, localConvEstimates);
+  const snapshots = normalizePoolSnapshots(quotaGroups, codexQuota);
 
   const byPool = {};
   let latestDivergeAtMs = 0;
@@ -297,12 +194,13 @@ export function updateFamilyQuotaTracker({
     if (!st.pools[pk]) st.pools[pk] = { fiveHour: null, weekly: null, recentLocalEvents: [] };
     st.pools[pk].recentLocalEvents = pruneRecentEvents(st.pools[pk].recentLocalEvents, cutoffMs);
 
-    const skipDelta = isFirstInit || reseededPools.has(pk);
-    if (!skipDelta && (deltas[pk].fiveHour > 0 || deltas[pk].weekly > 0)) {
+    const delta = localDeltas?.[pk] || { fiveHour: 0, weekly: 0 };
+    const skipDelta = skip.has(pk);
+    if (!skipDelta && (delta.fiveHour > 0 || delta.weekly > 0)) {
       st.pools[pk].recentLocalEvents.push({
         tsMs: nowMs,
-        h5: round4(deltas[pk].fiveHour),
-        wk: round4(deltas[pk].weekly),
+        h5: round4(delta.fiveHour),
+        wk: round4(delta.weekly),
       });
       dirty = true;
     }
@@ -316,12 +214,12 @@ export function updateFamilyQuotaTracker({
       Math.max(recentFromEventsWk, Number(recentFromStore?.wk) || 0) * cfg.delayedSettlementFactor;
 
     for (const win of WINDOWS) {
-      const bucket = snap?.[win] || null;
-      const currPct = readBucketPct(bucket);
-      const currReset = bucket?.resetTime || null;
-      const deltaLocal = skipDelta ? 0 : deltas[pk][win];
+      const nb = snap?.[win] || null;
+      const currPct = nb ? nb.pct : null;
+      const currReset = nb?.resetTime || null;
+      const deltaLocal = skipDelta ? 0 : delta[win] || 0;
       const graceSeed = win === 'fiveHour' ? graceSeed5h : graceSeedWk;
-      if (reseededPools.has(pk) && st.pools[pk][win]) {
+      if (skip.has(pk) && st.pools[pk][win]) {
         st.pools[pk][win].graceRemainingPct = round4(
           Math.max(st.pools[pk][win].graceRemainingPct || 0, graceSeed)
         );
@@ -393,7 +291,7 @@ export function updateFamilyQuotaTracker({
     }
   }
 
-  saveState(st, nowMs, isFirstInit);
+  saveState(st, nowMs, skip.size === POOLS.length);
 
   if (Object.keys(byPool).length === 0) {
     return null;
@@ -432,13 +330,6 @@ export function resetFamilyQuotaTracker({
       w.lastDivergeAtMs = 0;
       w.lastExcessPct = 0;
     }
-  }
-  if (targetPools.length === POOLS.length) {
-    st.knownConvEst = null;
-    st.reseedPools = {};
-  } else {
-    st.reseedPools = { ...(st.reseedPools || {}) };
-    for (const pk of targetPools) st.reseedPools[pk] = true;
   }
   dirty = true;
   saveState(st, nowMs, true);

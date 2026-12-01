@@ -13,7 +13,7 @@ import { extractUserPromptPreview, buildWakeTurn, aggregateStepsToTurns, compute
 import { reconcileAndPersistHistory, getPersistedTurnsForConversation, getLocalQuotaEstimatesByConv, getRecentLocalQuotaEstimatesByPool } from './task_history_store.mjs';
 import { parseCodexRolloutCached, extractTargetWorkdirFromText, stripSystemPromptHeader } from './codex_rollout_parser.mjs';
 import { buildRootMap, finalizeFleet, preselect, finalSelect, dismissConversation, restoreConversation } from './fleet/index.mjs';
-import { cloneQuotaGroups, mergeCatalogQuotaFallback, pickLatestCodexQuota, updateFamilyQuotaTracker, updateQuotaCalibrationTracker, handleQuotaAction } from './quota/index.mjs';
+import { cloneQuotaGroups, mergeCatalogQuotaFallback, pickLatestCodexQuota, updateQuotaTrackers, handleQuotaAction } from './quota/index.mjs';
 import { startBackgroundUpdateChecker, getPluginUpdateStatus, handleUpdaterAction } from './updater/index.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -1999,17 +1999,11 @@ async function buildTelemetryPayload(requestedConvId) {
       activeModelByPool[pk] = t.exactModelId;
     }
   }
-  const familyQuotaUsage = updateFamilyQuotaTracker({
+  const { familyQuotaUsage, quotaCalibration } = updateQuotaTrackers({
     quotaGroups,
     codexQuota,
     localConvEstimates,
     recentLocalSpendByPool,
-    nowMs,
-  });
-  const quotaCalibration = updateQuotaCalibrationTracker({
-    quotaGroups,
-    codexQuota,
-    localConvEstimates,
     activeModelByPool,
     nowMs,
   });

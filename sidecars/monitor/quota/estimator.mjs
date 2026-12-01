@@ -1,4 +1,4 @@
-import { loadQuotaRatesConfig, resolveModelQuotaRate } from './contract.mjs';
+import { loadQuotaRatesConfig, resolveModelEquivalence, resolveModelQuotaRate } from './contract.mjs';
 
 function round2(n) {
   return +Number(n).toFixed(2);
@@ -59,22 +59,39 @@ export function estimateQuotaFromByModel(byModel = [], fallbackMeta = null) {
     const rawTotal = Number(m.totalTokens) || rawIn + rawCache + rawOut;
     if (rawTotal <= 0 && rawIn <= 0 && rawCache <= 0 && rawOut <= 0) continue;
 
+    const modelText = `${m.exactModelId || ''} ${m.modelLabel || ''} ${m.responseModel || ''}`;
+    const rate = resolveModelQuotaRate(modelText, m.quotaGroupKey || fallbackMeta?.quotaGroupKey || 'gemini', config);
+    const weights = config.poolWeights?.[rate.pool] || config.weights;
+
     // If only totalTokens was stored without split, treat as uncached input fallback
     const wTok =
       rawIn > 0 || rawCache > 0 || rawOut > 0
-        ? computeWeightedTokens(rawIn, rawCache, rawOut, config.weights)
-        : rawTotal * config.weights.input;
+        ? computeWeightedTokens(rawIn, rawCache, rawOut, weights)
+        : rawTotal * weights.input;
     if (wTok <= 0) continue;
 
-    const modelText = `${m.exactModelId || ''} ${m.modelLabel || ''} ${m.responseModel || ''}`;
-    const rate = resolveModelQuotaRate(modelText, m.quotaGroupKey || fallbackMeta?.quotaGroupKey || 'gemini', config);
     const pct5h = wTok / rate.wTokPer1Pct5h;
     const pctWeek = pct5h * rate.weeklyTo5hRatio;
+    const eq = resolveModelEquivalence(modelText, rate.pool);
 
-    const cur = accumByPool.get(rate.pool) || { sum5h: 0, sumWeek: 0, sumWTok: 0 };
+    const cur = accumByPool.get(rate.pool) || {
+      sum5h: 0,
+      sumWeek: 0,
+      sumWTok: 0,
+      eqIn: 0,
+      eqCache: 0,
+      eqOut: 0,
+    };
     cur.sum5h += pct5h;
     cur.sumWeek += pctWeek;
     cur.sumWTok += wTok;
+    if (rawIn > 0 || rawCache > 0 || rawOut > 0) {
+      cur.eqIn += Math.max(0, rawIn) * eq;
+      cur.eqCache += Math.max(0, rawCache) * eq;
+      cur.eqOut += Math.max(0, rawOut) * eq;
+    } else {
+      cur.eqIn += Math.max(0, rawTotal) * eq;
+    }
     accumByPool.set(rate.pool, cur);
   }
 
@@ -85,7 +102,12 @@ export function estimateQuotaFromByModel(byModel = [], fallbackMeta = null) {
     byPool[pool] = {
       fiveHourUsedPct: round2(acc.sum5h),
       weeklyUsedPct: round2(acc.sumWeek),
+      fiveHourUsedPctRaw: acc.sum5h,
+      weeklyUsedPctRaw: acc.sumWeek,
       weightedTokens: Math.round(acc.sumWTok),
+      eqInputTokens: acc.eqIn,
+      eqCacheReadTokens: acc.eqCache,
+      eqOutputTokens: acc.eqOut,
       isApproxConcurrent: false,
       isEstimated: true,
     };

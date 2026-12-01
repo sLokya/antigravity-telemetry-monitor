@@ -5,8 +5,8 @@ import {
   DEFAULT_CALIBRATION_RULES,
   DEFAULT_POOL_RATES,
   QUOTA_RATES_OVERRIDE_FILE,
-  getPoolRateSignature,
   loadQuotaRatesConfig,
+  normalizePoolSnapshots,
   readRawQuotaRatesOverride,
   resolveModelQuotaRate,
   resetQuotaRatesOverride,
@@ -34,13 +34,6 @@ function clamp(n, lo, hi) {
   return Math.min(hi, Math.max(lo, n));
 }
 
-function readBucketPct(bucket) {
-  if (!bucket || bucket.isFallback) return null;
-  const frac = bucket?.remainingFraction;
-  if (typeof frac !== 'number' || !Number.isFinite(frac)) return null;
-  return round4(Math.min(1, Math.max(0, frac)) * 100);
-}
-
 function parseIsoMs(iso) {
   if (!iso || typeof iso !== 'string') return 0;
   const ms = Date.parse(iso);
@@ -60,20 +53,20 @@ function loadState(stateFile = CALIBRATION_STATE_FILE) {
     try {
       const parsed = JSON.parse(readFileSync(stateFile, 'utf-8'));
       if (parsed && typeof parsed === 'object' && parsed.pools && typeof parsed.pools === 'object') {
+        if (parsed.version !== 2 || 'knownConvEst' in parsed || 'reseedPools' in parsed || 'poolRateSigs' in parsed) {
+          dirty = true;
+        }
         state = {
           _file: stateFile,
-          version: 1,
+          version: 2,
           updatedAtMs: Number(parsed.updatedAtMs) || Date.now(),
-          knownConvEst: parsed.knownConvEst && typeof parsed.knownConvEst === 'object' ? parsed.knownConvEst : {},
-          reseedPools: parsed.reseedPools && typeof parsed.reseedPools === 'object' ? parsed.reseedPools : {},
-          poolRateSigs: parsed.poolRateSigs && typeof parsed.poolRateSigs === 'object' ? parsed.poolRateSigs : {},
           pools: parsed.pools,
         };
         return state;
       }
     } catch { /* start fresh on corrupt state file */ }
   }
-  state = { _file: stateFile, version: 1, updatedAtMs: 0, knownConvEst: null, reseedPools: {}, poolRateSigs: {}, pools: {} };
+  state = { _file: stateFile, version: 2, updatedAtMs: 0, pools: {} };
   return state;
 }
 
@@ -92,84 +85,6 @@ function saveState(st, nowMs, force = false) {
   } catch {
     // ignore disk write errors
   }
-}
-
-function extractPoolSnapshots(quotaGroups, codexQuota) {
-  const qg = quotaGroups && typeof quotaGroups === 'object' ? quotaGroups : {};
-  return {
-    gemini: qg.gemini || null,
-    '3p': qg['3p'] || null,
-    codex: codexQuota || qg.codex || null,
-  };
-}
-
-function cloneConvEstimates(localConvEstimates) {
-  const out = {};
-  if (!localConvEstimates || typeof localConvEstimates !== 'object') return out;
-  for (const [cid, perPool] of Object.entries(localConvEstimates)) {
-    if (!perPool || typeof perPool !== 'object') continue;
-    const entry = {};
-    for (const pk of POOLS) {
-      const v = perPool[pk];
-      if (!v) continue;
-      const h5 = Number(v.h5) || 0;
-      const wk = Number(v.wk) || 0;
-      const wTok = Number(v.wTok) || 0;
-      if (h5 > 0 || wk > 0 || wTok > 0) {
-        entry[pk] = { h5: round4(h5), wk: round4(wk), wTok: Math.round(wTok) };
-      }
-    }
-    if (Object.keys(entry).length > 0) out[cid] = entry;
-  }
-  return out;
-}
-
-function computeLocalDeltas(st, localConvEstimates) {
-  const deltas = {};
-  for (const pk of POOLS) {
-    deltas[pk] = { fiveHour: 0, weekly: 0, wTok: 0 };
-  }
-
-  const nextKnown = cloneConvEstimates(localConvEstimates);
-  if (st.knownConvEst === null) {
-    st.knownConvEst = nextKnown;
-    st.reseedPools = {};
-    dirty = true;
-    return { deltas, isFirstInit: true, reseededPools: new Set(POOLS) };
-  }
-
-  const reseededPools = new Set(
-    Object.keys(st.reseedPools || {}).filter((pk) => Boolean(st.reseedPools[pk]))
-  );
-
-  for (const [cid, currPools] of Object.entries(nextKnown)) {
-    const prevPools = st.knownConvEst[cid] || {};
-    for (const pk of POOLS) {
-      if (reseededPools.has(pk)) continue;
-      const c = currPools[pk];
-      if (!c) continue;
-      const p = prevPools[pk] || { h5: 0, wk: 0, wTok: 0 };
-      if (c.h5 > p.h5) {
-        deltas[pk].fiveHour += c.h5 - p.h5;
-        dirty = true;
-      }
-      if (c.wk > p.wk) {
-        deltas[pk].weekly += c.wk - p.wk;
-        dirty = true;
-      }
-      if (c.wTok > p.wTok) {
-        deltas[pk].wTok += c.wTok - p.wTok;
-        dirty = true;
-      }
-    }
-  }
-
-  st.knownConvEst = nextKnown;
-  if (reseededPools.size > 0) {
-    st.reseedPools = {};
-    dirty = true;
-  }
-  return { deltas, isFirstInit: false, reseededPools };
 }
 
 function updateWindowState(winState, currPct, currReset, localDelta, wTokDelta, familyCfg, nowMs) {
@@ -265,6 +180,7 @@ function evaluatePoolCalibration(pk, poolState, effectiveRate, nowMs, activeMode
   const settledForOverestimate =
     lastActivityMs === 0 || nowMs - lastActivityMs >= rules.overestimateSettleMs;
   const isExhaustedFloor = h5 !== null && h5.lastRemainingPct <= rules.minRemainingFloorPct;
+  const isWeeklyExhausted = wk !== null && wk.lastRemainingPct <= rules.minRemainingFloorPct;
 
   let activeModelRate = null;
   if (activeModelText) {
@@ -277,37 +193,49 @@ function evaluatePoolCalibration(pk, poolState, effectiveRate, nowMs, activeMode
     };
   }
 
-  const canCalibrate =
+  const minDrop5h = rules.minActualDrop5hPctByPool?.[pk] ?? rules.minActualDrop5hPct;
+  const canCalib5h =
     h5 !== null &&
     !isExhaustedFloor &&
-    actualDrop5hPct >= rules.minActualDrop5hPct &&
+    actualDrop5hPct >= minDrop5h &&
     localEst5hPct >= rules.minLocalEst5hPct;
+  const canCalibWk =
+    wk !== null &&
+    !isWeeklyExhausted &&
+    actualDropWeeklyPct >= rules.minActualDropWeeklyPct &&
+    localEstWeeklyPct >= rules.minLocalEstWeeklyPct;
+  let canCalibrate = canCalib5h || canCalibWk;
 
   let proposedRate = null;
+  let anomaly = null;
   if (canCalibrate) {
-    const rawScale = localEst5hPct / actualDrop5hPct;
-    const clampedScale = clamp(rawScale, rules.minScaleFactor, rules.maxScaleFactor);
-    const nextWTok = Math.round(
-      clamp(
-        effectiveRate.wTokPer1Pct5h * clampedScale,
-        rules.minWTokPer1Pct5h,
-        rules.maxWTokPer1Pct5h
-      )
-    );
-    const nextRatio =
-      actualDropWeeklyPct >= rules.minWeeklyDropForRatioPct
-        ? round4(clamp(actualDropWeeklyPct / actualDrop5hPct, 0.02, 1.0))
+    const basis = canCalib5h ? 'fiveHour' : 'weekly';
+    const rawScale = canCalib5h ? localEst5hPct / actualDrop5hPct : localEstWeeklyPct / actualDropWeeklyPct;
+    if (rawScale < rules.minScaleFactor || rawScale > rules.maxScaleFactor) {
+      canCalibrate = false;
+      proposedRate = null;
+      anomaly = { reason: 'ratio_out_of_range', ratio: round2(rawScale), basis };
+    } else {
+      const clampedScale = clamp(rawScale, rules.minScaleFactor, rules.maxScaleFactor);
+      const nextWTok = Math.round(
+        clamp(effectiveRate.wTokPer1Pct5h * clampedScale, rules.minWTokPer1Pct5h, rules.maxWTokPer1Pct5h)
+      );
+      const weeklyCalibrated = canCalib5h ? actualDropWeeklyPct >= rules.minWeeklyDropForRatioPct : true;
+      const nextRatio = canCalib5h && actualDropWeeklyPct >= rules.minWeeklyDropForRatioPct
+        ? round4(clamp(actualDropWeeklyPct / actualDrop5hPct, 0.02, 1.5))
         : effectiveRate.weeklyTo5hRatio;
 
-    proposedRate = {
-      wTokPer1Pct5h: nextWTok,
-      modelWTokPer1Pct5h: activeModelRate
-        ? Math.round(clamp(activeModelRate.wTokPer1Pct5h * clampedScale, rules.minWTokPer1Pct5h, rules.maxWTokPer1Pct5h))
-        : nextWTok,
-      weeklyTo5hRatio: nextRatio,
-      scaleFactor: round2(clampedScale),
-      weeklyCalibrated: actualDropWeeklyPct >= rules.minWeeklyDropForRatioPct,
-    };
+      proposedRate = {
+        wTokPer1Pct5h: nextWTok,
+        modelWTokPer1Pct5h: activeModelRate
+          ? Math.round(clamp(activeModelRate.wTokPer1Pct5h * clampedScale, rules.minWTokPer1Pct5h, rules.maxWTokPer1Pct5h))
+          : nextWTok,
+        weeklyTo5hRatio: nextRatio,
+        scaleFactor: round2(clampedScale),
+        weeklyCalibrated,
+        basis,
+      };
+    }
   }
 
   let overestimateAlert = null;
@@ -322,29 +250,34 @@ function evaluatePoolCalibration(pk, poolState, effectiveRate, nowMs, activeMode
     overDiffPct >= rules.overestimateMinDiffPct &&
     localEst5hPct >= actualDrop5hPct * rules.overestimateMinRatio
   ) {
-    const rawScale = clamp(localEst5hPct / actualDrop5hPct, 1.1, rules.maxScaleFactor);
-    const suggestedWTokPer1Pct5h = Math.round(
-      clamp(
-        effectiveRate.wTokPer1Pct5h * rawScale,
-        rules.minWTokPer1Pct5h,
-        rules.maxWTokPer1Pct5h
-      )
-    );
-    overestimateAlert = {
-      active: true,
-      poolKey: pk,
-      actualDrop5hPct,
-      localEst5hPct,
-      diffPct: overDiffPct,
-      ratio: overRatio,
-      suggestedWTokPer1Pct5h,
-      currentWTokPer1Pct5h: effectiveRate.wTokPer1Pct5h,
-      activeModelId: activeModelRate?.modelId || '',
-      currentModelWTokPer1Pct5h: activeModelRate?.wTokPer1Pct5h || effectiveRate.wTokPer1Pct5h,
-      suggestedModelWTokPer1Pct5h: activeModelRate
-        ? Math.round(clamp(activeModelRate.wTokPer1Pct5h * rawScale, rules.minWTokPer1Pct5h, rules.maxWTokPer1Pct5h))
-        : suggestedWTokPer1Pct5h,
-    };
+    const overRatioRaw = localEst5hPct / actualDrop5hPct;
+    if (localEst5hPct <= 100 && overRatioRaw <= rules.maxScaleFactor) {
+      const rawScale = clamp(overRatioRaw, 1.1, rules.maxScaleFactor);
+      const suggestedWTokPer1Pct5h = Math.round(
+        clamp(
+          effectiveRate.wTokPer1Pct5h * rawScale,
+          rules.minWTokPer1Pct5h,
+          rules.maxWTokPer1Pct5h
+        )
+      );
+      overestimateAlert = {
+        active: true,
+        poolKey: pk,
+        actualDrop5hPct,
+        localEst5hPct,
+        diffPct: overDiffPct,
+        ratio: overRatio,
+        suggestedWTokPer1Pct5h,
+        currentWTokPer1Pct5h: effectiveRate.wTokPer1Pct5h,
+        activeModelId: activeModelRate?.modelId || '',
+        currentModelWTokPer1Pct5h: activeModelRate?.wTokPer1Pct5h || effectiveRate.wTokPer1Pct5h,
+        suggestedModelWTokPer1Pct5h: activeModelRate
+          ? Math.round(clamp(activeModelRate.wTokPer1Pct5h * rawScale, rules.minWTokPer1Pct5h, rules.maxWTokPer1Pct5h))
+          : suggestedWTokPer1Pct5h,
+      };
+    } else {
+      anomaly = anomaly || { reason: 'overestimate_ratio_out_of_range', ratio: round2(overRatioRaw) };
+    }
   }
 
   return {
@@ -367,35 +300,29 @@ function evaluatePoolCalibration(pk, poolState, effectiveRate, nowMs, activeMode
       wTokPer1Pct5h: def.wTokPer1Pct5h,
       weeklyTo5hRatio: def.weeklyTo5hRatio,
     },
+    minActualDrop5hPct: minDrop5h,
     canCalibrate,
     proposedRate,
     overestimateAlert,
+    anomaly,
   };
 }
 
 export function updateQuotaCalibrationTracker({
   quotaGroups = null,
   codexQuota = null,
-  localConvEstimates = {},
+  localDeltas = {},
+  skipPools = new Set(),
   activeModelByPool = {},
   nowMs = Date.now(),
   stateFile = CALIBRATION_STATE_FILE,
   overrideFile = QUOTA_RATES_OVERRIDE_FILE,
 } = {}) {
+  const skip = skipPools instanceof Set ? skipPools : new Set(Array.isArray(skipPools) ? skipPools : []);
   const ratesCfg = loadQuotaRatesConfig(nowMs);
   const familyCfg = ratesCfg.familyDetection;
   const st = loadState(stateFile);
-  if (!st.poolRateSigs || typeof st.poolRateSigs !== 'object') st.poolRateSigs = {};
-  for (const pk of POOLS) {
-    const sig = getPoolRateSignature(pk, ratesCfg);
-    if (st.poolRateSigs[pk] !== sig) {
-      if (st.knownConvEst !== null) st.reseedPools = { ...(st.reseedPools || {}), [pk]: true };
-      st.poolRateSigs[pk] = sig;
-      dirty = true;
-    }
-  }
-  const snapshots = extractPoolSnapshots(quotaGroups, codexQuota);
-  const { deltas, isFirstInit, reseededPools } = computeLocalDeltas(st, localConvEstimates);
+  const snapshots = normalizePoolSnapshots(quotaGroups, codexQuota);
 
   const pools = {};
   const overestimateAlerts = [];
@@ -405,13 +332,14 @@ export function updateQuotaCalibrationTracker({
     const snap = snapshots[pk];
     if (!st.pools[pk]) st.pools[pk] = { fiveHour: null, weekly: null, soloMarkedAtMs: 0 };
 
-    const skipDelta = isFirstInit || reseededPools.has(pk);
+    const delta = localDeltas?.[pk] || { fiveHour: 0, weekly: 0, wTok: 0 };
+    const skipDelta = skip.has(pk);
     for (const win of WINDOWS) {
-      const bucket = snap?.[win] || null;
-      const currPct = readBucketPct(bucket);
-      const currReset = bucket?.resetTime || null;
-      const deltaLocal = skipDelta ? 0 : deltas[pk][win];
-      const deltaWTok = skipDelta ? 0 : win === 'fiveHour' ? deltas[pk].wTok : 0;
+      const nb = snap?.[win] || null;
+      const currPct = nb ? nb.pct : null;
+      const currReset = nb?.resetTime || null;
+      const deltaLocal = skipDelta ? 0 : delta[win] || 0;
+      const deltaWTok = skipDelta ? 0 : delta.wTok || 0;
       const prevStarted = st.pools[pk][win]?.startedAtMs || 0;
       st.pools[pk][win] = updateWindowState(
         st.pools[pk][win],
@@ -443,13 +371,14 @@ export function updateQuotaCalibrationTracker({
     }
   }
 
-  saveState(st, nowMs, isFirstInit);
+  saveState(st, nowMs, skip.size === POOLS.length);
 
   return {
     updatedAtMs: nowMs,
     overrideFile,
     hasOverrides,
     minActualDrop5hPct: DEFAULT_CALIBRATION_RULES.minActualDrop5hPct,
+    minActualDropWeeklyPct: DEFAULT_CALIBRATION_RULES.minActualDropWeeklyPct,
     overestimateAlerts,
     pools,
   };
@@ -469,16 +398,6 @@ function resetPoolWindows(p, nowMs, soloMarkedAtMs = 0) {
   }
 }
 
-function markPoolsForReseed(st, targets) {
-  if (targets.length === POOLS.length) {
-    st.knownConvEst = null;
-    st.reseedPools = {};
-  } else {
-    st.reseedPools = { ...(st.reseedPools || {}) };
-    for (const pk of targets) st.reseedPools[pk] = true;
-  }
-}
-
 export function startSoloCalibrationWindow({
   poolKey = '',
   nowMs = Date.now(),
@@ -487,7 +406,6 @@ export function startSoloCalibrationWindow({
   const st = loadState(stateFile);
   const targets = poolKey && POOLS.includes(poolKey) ? [poolKey] : POOLS;
   for (const pk of targets) resetPoolWindows(st.pools?.[pk], nowMs, nowMs);
-  markPoolsForReseed(st, targets);
   dirty = true;
   saveState(st, nowMs, true);
   return { ok: true, poolKey: poolKey || 'all', startedAtMs: nowMs };
@@ -505,12 +423,19 @@ export function applyPoolCalibration({
   }
   const st = loadState(stateFile);
   const p = st.pools?.[poolKey];
-  if (!p || !p.fiveHour) {
+  if (!p || (!p.fiveHour && !p.weekly)) {
     return { ok: false, error: `${poolKey} 尚无配额采样数据` };
   }
 
   const effectiveRate = resolveEffectivePoolRate(poolKey, overrideFile, nowMs);
   const evalPool = evaluatePoolCalibration(poolKey, p, effectiveRate, nowMs);
+
+  if (evalPool.anomaly) {
+    return {
+      ok: false,
+      error: `${poolKey} 估算/实降比值 ${evalPool.anomaly.ratio}× 超出可信范围 [${DEFAULT_CALIBRATION_RULES.minScaleFactor}, ${DEFAULT_CALIBRATION_RULES.maxScaleFactor}]，疑似统计污染；请先「重置校准起点」后重新采样`,
+    };
+  }
 
   let nextWTok = effectiveRate.wTokPer1Pct5h;
   let nextRatio = effectiveRate.weeklyTo5hRatio;
@@ -526,7 +451,7 @@ export function applyPoolCalibration({
     if (!evalPool.canCalibrate || !evalPool.proposedRate) {
       return {
         ok: false,
-        error: `需先在本机独享状态下产生至少 ${DEFAULT_CALIBRATION_RULES.minActualDrop5hPct}% 账号实降与本机估算（当前实降 ${evalPool.actualDrop5hPct}% / 估算 ${evalPool.localEst5hPct}%）`,
+        error: `需先在本机独享状态下产生至少 5h 实降 ≥${evalPool.minActualDrop5hPct}% 或周实降 ≥${DEFAULT_CALIBRATION_RULES.minActualDropWeeklyPct}%（当前 5h ${evalPool.actualDrop5hPct}% / 估 ${evalPool.localEst5hPct}%；周 ${evalPool.actualDropWeeklyPct}% / 估 ${evalPool.localEstWeeklyPct}%）`,
       };
     }
     nextWTok = evalPool.proposedRate.wTokPer1Pct5h;
@@ -542,7 +467,6 @@ export function applyPoolCalibration({
 
   // Re-baseline this pool cleanly after rate update
   resetPoolWindows(p, nowMs, 0);
-  markPoolsForReseed(st, [poolKey]);
   dirty = true;
   saveState(st, nowMs, true);
 
@@ -565,7 +489,6 @@ export function resetCalibratedPoolRates({
   const st = loadState(stateFile);
   const targets = poolKey && POOLS.includes(poolKey) ? [poolKey] : POOLS;
   for (const pk of targets) resetPoolWindows(st.pools?.[pk], nowMs, 0);
-  markPoolsForReseed(st, targets);
   dirty = true;
   saveState(st, nowMs, true);
   return {

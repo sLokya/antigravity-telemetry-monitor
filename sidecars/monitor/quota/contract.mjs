@@ -26,6 +26,50 @@ export const CALIBRATION_STATE_FILE = join(
   'telemetry_quota_calibration.json'
 );
 
+export const LOCAL_SPEND_LEDGER_FILE = join(
+  homedir(),
+  '.gemini',
+  'antigravity',
+  'scratch',
+  'telemetry_quota_ledger.json'
+);
+
+export const RATE_SAMPLES_FILE = join(
+  homedir(),
+  '.gemini',
+  'antigravity',
+  'scratch',
+  'telemetry_quota_samples.json'
+);
+
+export const DEFAULT_LEDGER_RULES = Object.freeze({
+  newConvGraceMs: 120000,
+  maxKnownConvs: 500,
+  flushIntervalMs: 4000,
+});
+
+export const DEFAULT_SAMPLE_RULES = Object.freeze({
+  minDropPct: Object.freeze({ gemini: 1.0, '3p': 1.0, codex: 3.0 }),
+  settleMs: 180000,
+  stableMs: 120000,
+  idleDropMs: 720000,
+  resetShiftMs: 600000,
+  refillPct: 1.0,
+  maxSamples: 60,
+  maxIdleDrops: 50,
+  minSamplesScale: 2,
+  minSamplesFull: 6,
+  autoBaselineMinR2: 0.5,
+  recentN: 4,
+  minRecentForDrift: 3,
+  driftDownRatio: 0.75,
+  driftUpRatio: 1.33,
+  driftConsistDown: 0.85,
+  driftConsistUp: 1.18,
+  priorStrength: 0.01,
+  outlierRelErr: 0.6,
+});
+
 export const DEFAULT_FAMILY_DETECTION = Object.freeze({
   minFiveHourExcessPct: 3.0,
   minWeeklyExcessPct: 1.0,
@@ -39,8 +83,11 @@ export const DEFAULT_FAMILY_DETECTION = Object.freeze({
 });
 
 export const DEFAULT_CALIBRATION_RULES = Object.freeze({
-  minActualDrop5hPct: 2.0,
-  minLocalEst5hPct: 0.3,
+  minActualDrop5hPct: 1.0,
+  minActualDrop5hPctByPool: Object.freeze({ codex: 3.0 }),
+  minLocalEst5hPct: 0.2,
+  minActualDropWeeklyPct: 0.5,
+  minLocalEstWeeklyPct: 0.15,
   minWeeklyDropForRatioPct: 0.5,
   overestimateMinActualDrop5hPct: 2.0,
   overestimateMinDiffPct: 4.0,
@@ -56,25 +103,32 @@ export const DEFAULT_CALIBRATION_RULES = Object.freeze({
 export const DEFAULT_TOKEN_WEIGHTS = Object.freeze({
   input: 1.0,
   cacheRead: 0.1,
-  output: 5.0,
+  output: 6.0,
+});
+
+export const DEFAULT_POOL_TOKEN_WEIGHTS = Object.freeze({
+  gemini: Object.freeze({ input: 1.0, cacheRead: 0.1, output: 6.0 }),
+  '3p': Object.freeze({ input: 1.25, cacheRead: 0.1, output: 5.0 }),
+  codex: Object.freeze({ input: 1.0, cacheRead: 0.1, output: 8.0 }),
 });
 
 // Calibrated from solo-turn baselines (wTok per 1% of 5h quota)
 // so shared-account / concurrent usage cannot contaminate per-turn cost.
 export const DEFAULT_POOL_RATES = Object.freeze({
-  gemini: Object.freeze({ wTokPer1Pct5h: 750000, weeklyTo5hRatio: 0.25 }),
+  gemini: Object.freeze({ wTokPer1Pct5h: 285000, weeklyTo5hRatio: 0.5 }),
   '3p': Object.freeze({ wTokPer1Pct5h: 110000, weeklyTo5hRatio: 0.5 }),
-  codex: Object.freeze({ wTokPer1Pct5h: 78000, weeklyTo5hRatio: 0.17 }),
+  codex: Object.freeze({ wTokPer1Pct5h: 75000, weeklyTo5hRatio: 0.15 }),
 });
 
 export const DEFAULT_MODEL_PATTERNS = Object.freeze([
   { match: /claude.*opus/i, pool: '3p', wTokPer1Pct5h: 110000, weeklyTo5hRatio: 0.5 },
   { match: /claude.*sonnet/i, pool: '3p', wTokPer1Pct5h: 220000, weeklyTo5hRatio: 0.5 },
   { match: /claude.*haiku/i, pool: '3p', wTokPer1Pct5h: 550000, weeklyTo5hRatio: 0.5 },
-  { match: /\bastra\b/i, pool: 'codex', wTokPer1Pct5h: 15500, weeklyTo5hRatio: 0.145 },
-  { match: /\bsol\b|\bcodex\b/i, pool: 'codex', wTokPer1Pct5h: 78000, weeklyTo5hRatio: 0.17 },
-  { match: /\b(hydrogen|flash|lite|mini)\b/i, pool: 'gemini', wTokPer1Pct5h: 1800000, weeklyTo5hRatio: 0.25 },
-  { match: /\b(neon|carbon|pro|gemini)\b/i, pool: 'gemini', wTokPer1Pct5h: 750000, weeklyTo5hRatio: 0.25 },
+  { match: /\bastra\b/i, pool: 'codex', wTokPer1Pct5h: 19000, weeklyTo5hRatio: 0.13 },
+  { match: /\bterra\b/i, pool: 'codex', wTokPer1Pct5h: 29000, weeklyTo5hRatio: 0.25 },
+  { match: /\bsol\b|\bcodex\b/i, pool: 'codex', wTokPer1Pct5h: 75000, weeklyTo5hRatio: 0.15 },
+  { match: /\b(hydrogen|flash|lite|mini)\b/i, pool: 'gemini', wTokPer1Pct5h: 720000, weeklyTo5hRatio: 0.5 },
+  { match: /\b(neon|carbon|pro|gemini)\b/i, pool: 'gemini', wTokPer1Pct5h: 285000, weeklyTo5hRatio: 0.5 },
 ]);
 
 let cachedConfig = null;
@@ -126,6 +180,18 @@ export function loadQuotaRatesConfig(nowMs = Date.now()) {
     cacheRead: validNonNeg(userOverride?.tokenWeights?.cacheRead, DEFAULT_TOKEN_WEIGHTS.cacheRead),
     output: validNonNeg(userOverride?.tokenWeights?.output, DEFAULT_TOKEN_WEIGHTS.output),
   };
+
+  const hasGlobalWeightOv = Boolean(userOverride?.tokenWeights && typeof userOverride.tokenWeights === 'object');
+  const poolWeights = {};
+  for (const [pk, defW] of Object.entries(DEFAULT_POOL_TOKEN_WEIGHTS)) {
+    const pwOv = userOverride?.poolWeights?.[pk];
+    const baseW = hasGlobalWeightOv ? weights : defW;
+    poolWeights[pk] = {
+      input: validNonNeg(pwOv?.input, baseW.input),
+      cacheRead: validNonNeg(pwOv?.cacheRead, baseW.cacheRead),
+      output: validNonNeg(pwOv?.output, baseW.output),
+    };
+  }
 
   const pools = {};
   for (const [pk, def] of Object.entries(DEFAULT_POOL_RATES)) {
@@ -187,7 +253,7 @@ export function loadQuotaRatesConfig(nowMs = Date.now()) {
     ),
   };
 
-  cachedConfig = { weights, pools, customModels, familyDetection };
+  cachedConfig = { weights, poolWeights, pools, customModels, familyDetection };
   return cachedConfig;
 }
 
@@ -241,7 +307,7 @@ export function invalidateQuotaRatesCache() {
 }
 
 export function getPoolRateSignature(poolKey, config = loadQuotaRatesConfig()) {
-  const w = config.weights || DEFAULT_TOKEN_WEIGHTS;
+  const w = config.poolWeights?.[poolKey] || config.weights || DEFAULT_TOKEN_WEIGHTS;
   const pool = config.pools?.[poolKey] || DEFAULT_POOL_RATES[poolKey] || {};
   const pats = DEFAULT_MODEL_PATTERNS
     .filter((p) => p.pool === poolKey)
@@ -265,9 +331,44 @@ export function readRawQuotaRatesOverride(overrideFile = QUOTA_RATES_OVERRIDE_FI
   }
 }
 
+export function resolveModelEquivalence(modelText, poolKey) {
+  const pool = DEFAULT_POOL_RATES[poolKey] ? poolKey : 'gemini';
+  const base = DEFAULT_POOL_RATES[pool].wTokPer1Pct5h;
+  const raw = String(modelText || '').trim();
+  for (const pat of DEFAULT_MODEL_PATTERNS) {
+    if (pat.match.test(raw)) {
+      return base / pat.wTokPer1Pct5h;
+    }
+  }
+  return 1;
+}
+
+function normBucket(b) {
+  if (!b || b.isFallback) return null;
+  const frac = b.remainingFraction;
+  if (typeof frac !== 'number' || !Number.isFinite(frac)) return null;
+  return {
+    pct: +((Math.min(1, Math.max(0, frac)) * 100).toFixed(4)),
+    resetTime: b.resetTime || null,
+  };
+}
+
+export function normalizePoolSnapshots(quotaGroups, codexQuota) {
+  const qg = quotaGroups && typeof quotaGroups === 'object' ? quotaGroups : {};
+  const normPool = (snap) => ({
+    fiveHour: normBucket(snap?.fiveHour),
+    weekly: normBucket(snap?.weekly),
+  });
+  return {
+    gemini: normPool(qg.gemini),
+    '3p': normPool(qg['3p']),
+    codex: normPool(codexQuota || qg.codex),
+  };
+}
+
 export function saveQuotaPoolRateOverride(
   poolKey,
-  { wTokPer1Pct5h, weeklyTo5hRatio, calibratedAtMs = Date.now(), note = '' },
+  { wTokPer1Pct5h, weeklyTo5hRatio, calibratedAtMs = Date.now(), note = '', weights = null },
   overrideFile = QUOTA_RATES_OVERRIDE_FILE
 ) {
   if (!DEFAULT_POOL_RATES[poolKey]) {
@@ -290,6 +391,17 @@ export function saveQuotaPoolRateOverride(
     updatedAtMs: calibratedAtMs,
     pools: nextPools,
   };
+  if (weights && typeof weights === 'object') {
+    const defW = DEFAULT_POOL_TOKEN_WEIGHTS[poolKey] || DEFAULT_TOKEN_WEIGHTS;
+    nextDoc.poolWeights = {
+      ...(existing.poolWeights || {}),
+      [poolKey]: {
+        input: +validNonNeg(weights.input, defW.input).toFixed(4),
+        cacheRead: +validNonNeg(weights.cacheRead, defW.cacheRead).toFixed(4),
+        output: +validNonNeg(weights.output, defW.output).toFixed(4),
+      },
+    };
+  }
   const dir = dirname(overrideFile);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   writeFileSync(overrideFile, JSON.stringify(nextDoc, null, 2), 'utf-8');
@@ -318,8 +430,11 @@ export function resetQuotaRatesOverride(poolKey = '', overrideFile = QUOTA_RATES
 
   const nextPools = { ...(existing.pools || {}) };
   delete nextPools[poolKey];
+  const nextPoolWeights = { ...(existing.poolWeights || {}) };
+  delete nextPoolWeights[poolKey];
   const hasOtherOverrides =
     Object.keys(nextPools).length > 0 ||
+    Object.keys(nextPoolWeights).length > 0 ||
     (existing.models && Object.keys(existing.models).length > 0) ||
     Boolean(existing.tokenWeights) ||
     Boolean(existing.familyDetection);
@@ -331,11 +446,13 @@ export function resetQuotaRatesOverride(poolKey = '', overrideFile = QUOTA_RATES
       writeFileSync(overrideFile, JSON.stringify({ updatedAtMs: Date.now(), pools: {} }, null, 2), 'utf-8');
     }
   } else {
-    writeFileSync(
-      overrideFile,
-      JSON.stringify({ ...existing, updatedAtMs: Date.now(), pools: nextPools }, null, 2),
-      'utf-8'
-    );
+    const nextDoc = { ...existing, updatedAtMs: Date.now(), pools: nextPools };
+    if (Object.keys(nextPoolWeights).length > 0) {
+      nextDoc.poolWeights = nextPoolWeights;
+    } else {
+      delete nextDoc.poolWeights;
+    }
+    writeFileSync(overrideFile, JSON.stringify(nextDoc, null, 2), 'utf-8');
   }
   if (overrideFile === QUOTA_RATES_OVERRIDE_FILE) invalidateQuotaRatesCache();
   return { removedAll: !hasOtherOverrides };

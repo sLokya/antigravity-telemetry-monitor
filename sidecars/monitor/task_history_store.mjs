@@ -8,13 +8,14 @@ const HOME = homedir();
 const SCRATCH_DIR = join(HOME, '.gemini', 'antigravity', 'scratch');
 export const TASK_HISTORY_FILE = join(SCRATCH_DIR, 'telemetry_task_history.json');
 
-const MAX_CONVERSATIONS = 100;
+const MAX_CONVERSATIONS = 250;
 const MAX_TURNS_PER_CONV = 80;
 const FLUSH_INTERVAL_MS = 3000;
 
 let inMemoryStore = null;
 let storeDirty = false;
 let lastFlushMs = 0;
+let lastProtectedIds = new Set();
 
 function loadStore() {
   if (inMemoryStore) return inMemoryStore;
@@ -41,12 +42,25 @@ function loadStore() {
   return inMemoryStore;
 }
 
-function pruneStore(store) {
+function pruneStore(store, protectedIds = lastProtectedIds) {
   const entries = Object.entries(store.conversations || {});
   if (entries.length <= MAX_CONVERSATIONS) return;
-  entries.sort((a, b) => (b[1]?.updatedAtMs || 0) - (a[1]?.updatedAtMs || 0));
+
+  const limit = Math.max(MAX_CONVERSATIONS, protectedIds?.size || 0);
   const kept = {};
-  for (const [cid, conv] of entries.slice(0, MAX_CONVERSATIONS)) {
+  const remaining = [];
+
+  for (const [cid, conv] of entries) {
+    if (protectedIds && protectedIds.has(cid)) {
+      kept[cid] = conv;
+    } else {
+      remaining.push([cid, conv]);
+    }
+  }
+
+  remaining.sort((a, b) => (b[1]?.updatedAtMs || 0) - (a[1]?.updatedAtMs || 0));
+  const slotsLeft = Math.max(0, limit - Object.keys(kept).length);
+  for (const [cid, conv] of remaining.slice(0, slotsLeft)) {
     kept[cid] = conv;
   }
   store.conversations = kept;
@@ -95,6 +109,7 @@ function toPublicPrunedTotals(prunedTotals) {
 
 export function reconcileAndPersistHistory({ fleetTasks = [], nowMs = Date.now() }) {
   const store = loadStore();
+  lastProtectedIds = new Set(fleetTasks.map((t) => t?.conversationId).filter(Boolean));
 
   for (const task of fleetTasks) {
     const cid = task.conversationId;
@@ -245,14 +260,20 @@ function accumulateQuotaByPool(acc, quotaUsage) {
   if (!byPool || typeof byPool !== 'object') return;
   for (const [pk, b] of Object.entries(byPool)) {
     if (!b || typeof b !== 'object') continue;
-    const h5 = Number(b.fiveHourUsedPct) || 0;
-    const wk = Number(b.weeklyUsedPct) || 0;
+    const h5 = Number(b.fiveHourUsedPctRaw ?? b.fiveHourUsedPct) || 0;
+    const wk = Number(b.weeklyUsedPctRaw ?? b.weeklyUsedPct) || 0;
     const wTok = Number(b.weightedTokens) || 0;
-    if (h5 <= 0 && wk <= 0 && wTok <= 0) continue;
-    if (!acc[pk]) acc[pk] = { h5: 0, wk: 0, wTok: 0 };
+    const tIn = Number(b.eqInputTokens) || 0;
+    const tCache = Number(b.eqCacheReadTokens) || 0;
+    const tOut = Number(b.eqOutputTokens) || 0;
+    if (h5 <= 0 && wk <= 0 && wTok <= 0 && tIn <= 0 && tCache <= 0 && tOut <= 0) continue;
+    if (!acc[pk]) acc[pk] = { h5: 0, wk: 0, wTok: 0, tIn: 0, tCache: 0, tOut: 0 };
     acc[pk].h5 += h5;
     acc[pk].wk += wk;
     acc[pk].wTok += wTok;
+    acc[pk].tIn += tIn;
+    acc[pk].tCache += tCache;
+    acc[pk].tOut += tOut;
   }
 }
 
@@ -265,11 +286,19 @@ export function getLocalQuotaEstimatesByConv() {
     if (convRec.prunedTotals) {
       accumulateQuotaByPool(acc, estimateTotalsQuotaUsage(convRec.prunedTotals));
     }
+    let minStarted = Infinity;
     for (const t of convRec.turns || []) {
       accumulateQuotaByPool(acc, estimateTurnQuotaUsage(t));
+      const s = Number(t?.startedAtMs) || 0;
+      if (s > 0 && s < minStarted) minStarted = s;
     }
     if (Object.keys(acc).length > 0) {
-      out[cid] = acc;
+      const firstActivityMs = convRec.prunedTotals
+        ? 0
+        : Number.isFinite(minStarted)
+          ? minStarted
+          : Number(convRec.updatedAtMs) || 0;
+      out[cid] = { pools: acc, firstActivityMs };
     }
   }
   return out;

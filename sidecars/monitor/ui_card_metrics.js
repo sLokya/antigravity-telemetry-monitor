@@ -107,9 +107,7 @@
               : tHud('quotaRecordedTip');
 
         if (bothZero) {
-          const text = compact
-            ? `5h ${approx}${tHud('quotaBelowMin')}`
-            : `5h ${approx}${tHud('quotaBelowMin')} · ${tHud('quotaWeek')} ${approx}${tHud('quotaBelowMin')}`;
+          const text = `5h ${approx}${tHud('quotaBelowMin')} · ${tHud('quotaWeek')} ${approx}${tHud('quotaBelowMin')}`;
           return `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] leading-tight mono tabular-nums ${meta.chipCls}" title="${escapeHtml(`${meta.label}: ${tip}`)}"><span>${meta.icon}</span><span>${escapeHtml(text)}</span></span>`;
         }
 
@@ -291,6 +289,7 @@
     return {
       meta,
       f5Text,
+      fwText,
       tip: `${prefix}${meta.label}: 5h ${f5Text} · ${tHud('quotaWeek')} ${fwText}${wTokStr}`,
     };
   }
@@ -305,10 +304,12 @@
     }
     const rootEst = Boolean(quotaUsage?.isEstimated || quotaUsage?.source === 'local_token_estimate');
     const scopeLabel = opts.scopeLabel || '';
+    const showWeekly = Boolean(opts.showWeekly);
     return entries
       .map(([pk, b]) => {
-        const { meta, f5Text, tip } = formatCompactQuotaPoolTip(pk, b, rootEst, scopeLabel);
-        return `<span class="${meta.textCls} font-semibold whitespace-nowrap" title="${escapeHtml(tip)}">${meta.icon}${escapeHtml(f5Text)}</span>`;
+        const { meta, f5Text, fwText, tip } = formatCompactQuotaPoolTip(pk, b, rootEst, scopeLabel);
+        const text = showWeekly ? `5h ${f5Text} · ${tHud('quotaWeek')} ${fwText}` : f5Text;
+        return `<span class="${meta.textCls} font-semibold whitespace-nowrap" title="${escapeHtml(tip)}">${meta.icon}${showWeekly ? ' ' : ''}${escapeHtml(text)}</span>`;
       })
       .join(' ');
   }
@@ -322,6 +323,13 @@
       (Array.isArray(st.byModel) && st.byModel.length > 0);
     const cum = useSession ? st : tt;
 
+    const tIn = tt.inputTokens || 0;
+    const tCache = tt.cacheReadTokens || 0;
+    const tOut = tt.outputTokens || 0;
+    const tTot = tt.totalTokens || 0;
+    const tHit = tt.cacheHitRate ?? 0;
+    const tPrompt = tIn + tCache;
+
     const sIn = cum.inputTokens || 0;
     const sCache = cum.cacheReadTokens || 0;
     const sOut = cum.outputTokens || 0;
@@ -330,53 +338,68 @@
     const sPrompt = sIn + sCache;
 
     const turnTag = tHud(extras.isCurrentRunning ? 'turnCur' : 'turnLast');
-    const tokTip = tHud('cardTokTip', fmtNum(sTot), fmtNum(sIn), fmtNum(sCache), fmtNum(sOut));
-    const cacheTip = tHud('cardCacheTip', sHit, fmtNum(sCache), fmtNum(sPrompt));
+    const tokTip = `${turnTag}: ${fmtNum(tTot)} (${tHud('tokIn')} ${fmtNum(tIn)} · ${tHud('tokCache')} ${fmtNum(tCache)} · ${tHud('tokOut')} ${fmtNum(tOut)}) | ${tHud('cardTokTip', fmtNum(sTot), fmtNum(sIn), fmtNum(sCache), fmtNum(sOut))}`;
+    const cacheTip = `${turnTag}: ${tHit}% (${fmtNum(tCache)} / ${fmtNum(tPrompt)}) | ${tHud('cardCacheTip', sHit, fmtNum(sCache), fmtNum(sPrompt))}`;
 
     const avgStream = extras.avgStreamingTps || 0;
     const avgEff = extras.avgEffectiveTps || 0;
     const curStream = extras.streamingTps || 0;
     const curEff = extras.effectiveTps || 0;
-    const speedMain =
+    const curSpeedVal =
+      curStream > 0
+        ? `<strong class="text-emerald-600 dark:text-emerald-400">${curStream}</strong><span class="text-[10px] text-[var(--muted-foreground)]">/s</span>`
+        : curEff > 0
+          ? `<strong class="text-indigo-600 dark:text-indigo-400">${curEff}</strong><span class="text-[10px] text-[var(--muted-foreground)]">/s</span>`
+          : `<span class="text-[var(--muted-foreground)]">--</span>`;
+    const avgSpeedVal =
       avgStream > 0
-        ? `<strong class="text-emerald-600 dark:text-emerald-400">${avgStream}</strong><span class="text-[10px] text-[var(--muted-foreground)]">/s</span>`
+        ? `<span class="font-semibold text-[var(--foreground)]">${avgStream}</span><span class="text-[10px] text-[var(--muted-foreground)]">/s</span>`
         : avgEff > 0
-          ? `<strong class="text-indigo-600 dark:text-indigo-400">${avgEff}</strong><span class="text-[10px] text-[var(--muted-foreground)]">/s</span>`
-          : curStream > 0
-            ? `<strong class="text-emerald-600 dark:text-emerald-400">${curStream}</strong><span class="text-[10px] text-[var(--muted-foreground)]">/s</span>`
-            : curEff > 0
-              ? `<strong class="text-indigo-600 dark:text-indigo-400">${curEff}</strong><span class="text-[10px] text-[var(--muted-foreground)]">/s</span>`
-              : `<span class="text-[var(--muted-foreground)]">--</span>`;
+          ? `<span class="font-semibold text-[var(--foreground)]">${avgEff}</span><span class="text-[10px] text-[var(--muted-foreground)]">/s</span>`
+          : `<span class="text-[var(--muted-foreground)]">--</span>`;
     const speedTip = tHud('cardSpeedTip', avgStream || curStream, avgEff || curEff, turnTag, curStream);
 
-    const quotaScope = tHud('sessionTotal');
-    const byPool = extractByPoolMap(cum.quotaUsage);
-    const rootEst = Boolean(cum.quotaUsage?.isEstimated || cum.quotaUsage?.source === 'local_token_estimate');
-    const quotaCellTip = byPool && Object.keys(byPool).length > 0
-      ? Object.entries(byPool)
-          .map(([pk, b]) => formatCompactQuotaPoolTip(pk, b, rootEst, quotaScope).tip)
-          .join(' | ')
-      : extras.isRunning
-        ? tHud('quotaWaitTip')
-        : tHud('quotaNoneTip');
+    const quotaScope = tHud('totalShort');
+    const formatPoolTips = (q, label) => {
+      const bp = extractByPoolMap(q);
+      if (!bp || Object.keys(bp).length === 0) return '';
+      const rEst = Boolean(q?.isEstimated || q?.source === 'local_token_estimate');
+      return Object.entries(bp)
+        .map(([pk, b]) => formatCompactQuotaPoolTip(pk, b, rEst, label).tip)
+        .join(' | ');
+    };
+    const quotaTipParts = [
+      formatPoolTips(tt.quotaUsage, turnTag),
+      formatPoolTips(cum.quotaUsage, tHud('sessionTotal')),
+    ].filter(Boolean);
+    const quotaCellTip =
+      quotaTipParts.length > 0
+        ? quotaTipParts.join(' || ')
+        : extras.isRunning
+          ? tHud('quotaWaitTip')
+          : tHud('quotaNoneTip');
 
     return `
       <div class="task-kpi-strip mono tnum text-[11px] leading-tight">
-        <div class="min-w-0" title="${escapeHtml(tokTip)}">
+        <div class="min-w-0 space-y-0.5" title="${escapeHtml(tokTip)}">
           <div class="text-[10px] font-sans text-[var(--muted-foreground)]">${escapeHtml(tHud('cardTokens'))}</div>
-          <div class="truncate"><strong class="text-indigo-600 dark:text-indigo-400">${fmtCompactTok(sTot)}</strong></div>
+          <div class="truncate"><span class="text-[10px] font-sans text-sky-600/85 dark:text-sky-400/85">${escapeHtml(turnTag)}</span> <strong class="text-indigo-600 dark:text-indigo-400">${fmtCompactTok(tTot)}</strong></div>
+          <div class="truncate"><span class="text-[10px] font-sans text-[var(--muted-foreground)]">${escapeHtml(tHud('totalShort'))}</span> <strong class="text-[var(--foreground)]">${fmtCompactTok(sTot)}</strong></div>
         </div>
-        <div class="min-w-0" title="${escapeHtml(cacheTip)}">
+        <div class="min-w-0 space-y-0.5" title="${escapeHtml(cacheTip)}">
           <div class="text-[10px] font-sans text-[var(--muted-foreground)]">${escapeHtml(tHud('cardCacheHit'))}</div>
-          <div class="truncate"><strong class="text-amber-600 dark:text-amber-400">${sHit}%</strong> <span class="text-[10px] text-[var(--muted-foreground)]">${fmtCompactTok(sCache)}</span></div>
+          <div class="truncate"><span class="text-[10px] font-sans text-sky-600/85 dark:text-sky-400/85">${escapeHtml(turnTag)}</span> <strong class="text-amber-600 dark:text-amber-400">${tHit}%</strong> <span class="text-[10px] text-[var(--muted-foreground)]">${fmtCompactTok(tCache)}</span></div>
+          <div class="truncate"><span class="text-[10px] font-sans text-[var(--muted-foreground)]">${escapeHtml(tHud('totalShort'))}</span> <span class="font-semibold text-[var(--foreground)]">${sHit}%</span> <span class="text-[10px] text-[var(--muted-foreground)]">${fmtCompactTok(sCache)}</span></div>
         </div>
-        <div class="min-w-0" title="${escapeHtml(speedTip)}">
+        <div class="min-w-0 space-y-0.5" title="${escapeHtml(speedTip)}">
           <div class="text-[10px] font-sans text-[var(--muted-foreground)]">${escapeHtml(tHud('cardSpeed'))}</div>
-          <div class="truncate">${speedMain}</div>
+          <div class="truncate"><span class="text-[10px] font-sans text-sky-600/85 dark:text-sky-400/85">${escapeHtml(turnTag)}</span> ${curSpeedVal}</div>
+          <div class="truncate"><span class="text-[10px] font-sans text-[var(--muted-foreground)]">${escapeHtml(tHud('avgShort'))}</span> ${avgSpeedVal}</div>
         </div>
-        <div class="min-w-0" title="${escapeHtml(quotaCellTip)}">
+        <div class="min-w-0 task-kpi-quota space-y-0.5" title="${escapeHtml(quotaCellTip)}">
           <div class="text-[10px] font-sans text-[var(--muted-foreground)]">${escapeHtml(tHud('cardQuota'))}</div>
-          <div class="truncate flex items-center gap-1">${renderCompactQuotaInline(cum.quotaUsage, { isRunning: extras.isRunning, scopeLabel: quotaScope })}</div>
+          <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5"><span class="text-[10px] font-sans text-sky-600/85 dark:text-sky-400/85 shrink-0">${escapeHtml(turnTag)}</span>${renderCompactQuotaInline(tt.quotaUsage, { isRunning: extras.isCurrentRunning, showWeekly: true, scopeLabel: turnTag })}</div>
+          <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5"><span class="text-[10px] font-sans text-[var(--muted-foreground)] shrink-0">${escapeHtml(quotaScope)}</span>${renderCompactQuotaInline(cum.quotaUsage, { isRunning: extras.isRunning, showWeekly: true, scopeLabel: tHud('sessionTotal') })}</div>
         </div>
       </div>
     `;
