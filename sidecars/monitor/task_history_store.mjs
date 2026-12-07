@@ -151,10 +151,12 @@ export function reconcileAndPersistHistory({ fleetTasks = [], nowMs = Date.now()
     }
 
     const incomingTurns = Array.isArray(task.turns) ? task.turns : [];
-    const mergedOrder = [];
+    const seenIncoming = new Set();
+    let mergedOrder = [];
 
     for (let tIdx = 0; tIdx < incomingTurns.length; tIdx++) {
       const inc = incomingTurns[tIdx];
+      if (!inc?.turnId) continue;
       const prev = existingMap.get(inc.turnId);
       const estimatedQuota = estimateTurnQuotaUsage(inc);
 
@@ -175,36 +177,57 @@ export function reconcileAndPersistHistory({ fleetTasks = [], nowMs = Date.now()
       });
 
       existingMap.set(inc.turnId, merged);
-      mergedOrder.push(inc.turnId);
+      if (!seenIncoming.has(inc.turnId)) {
+        seenIncoming.add(inc.turnId);
+        mergedOrder.push(inc.turnId);
+      } else {
+        storeDirty = true;
+      }
     }
 
     // Keep archived older turns only when live rollout is incomplete/missing;
     // when a Codex rollout was parsed completely from byte 0, incomingTurns are authoritative.
+    const legacyWholeId = `${cid}:t-1`;
+    const prevHasStepTurn =
+      task.engine !== 'CODEX' &&
+      (convRec.turns || []).some((pt) => pt?.turnId && pt.turnId.includes(':step:'));
+    const incomingIsOnlyLegacyWhole =
+      task.engine !== 'CODEX' && mergedOrder.length === 1 && mergedOrder[0] === legacyWholeId;
+    if (prevHasStepTurn && incomingIsOnlyLegacyWhole) {
+      mergedOrder = [];
+      storeDirty = true;
+    }
+
     const liveIdSet = new Set(mergedOrder);
     const hasCompleteCodexRollout =
       task.engine === 'CODEX' && Boolean(task.codexRolloutComplete) && mergedOrder.length > 0;
     const hasStepTurn =
-      task.engine !== 'CODEX' && mergedOrder.some((id) => id.includes(':step:'));
-    const legacyWholeId = `${cid}:t-1`;
+      prevHasStepTurn || (task.engine !== 'CODEX' && mergedOrder.some((id) => id.includes(':step:')));
     const archivedOlder = hasCompleteCodexRollout
       ? []
-      : (convRec.turns || [])
-          .filter((pt) => {
-            if (!pt?.turnId || liveIdSet.has(pt.turnId)) return false;
+      : (() => {
+          const archivedMap = new Map();
+          for (const pt of convRec.turns || []) {
+            if (!pt?.turnId || liveIdSet.has(pt.turnId)) continue;
             if (hasStepTurn && pt.turnId === legacyWholeId) {
               storeDirty = true;
-              return false;
+              continue;
             }
-            return true;
-          })
-          .map((pt) =>
-            stripHeavyStepsForArchive({
-              ...pt,
-              isRunning: false,
-              status: pt.status === 'RUNNING' ? 'DONE' : pt.status,
-              quotaUsage: estimateTurnQuotaUsage(pt),
-            })
-          );
+            if (archivedMap.has(pt.turnId)) {
+              storeDirty = true;
+            }
+            archivedMap.set(
+              pt.turnId,
+              stripHeavyStepsForArchive({
+                ...pt,
+                isRunning: false,
+                status: pt.status === 'RUNNING' ? 'DONE' : pt.status,
+                quotaUsage: estimateTurnQuotaUsage(pt),
+              })
+            );
+          }
+          return Array.from(archivedMap.values());
+        })();
     if (hasCompleteCodexRollout && (convRec.turns || []).some((pt) => pt?.turnId && !liveIdSet.has(pt.turnId))) {
       storeDirty = true;
     }

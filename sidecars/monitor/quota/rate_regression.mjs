@@ -132,6 +132,36 @@ function fitScaleOnly(pts, w0) {
   };
 }
 
+function prefilterByMedianRate(pts, w0, rules) {
+  if (pts.length < 4 || !Number.isFinite(rules.prefilterRateFactor) || rules.prefilterRateFactor <= 1) {
+    return { pts, removed: 0 };
+  }
+  const rates = pts.map(
+    (p) => (w0.input * p.x[0] + w0.cacheRead * p.x[1] + w0.output * p.x[2]) / p.y
+  );
+  const medRate = median(rates);
+  if (!(medRate > 0)) return { pts, removed: 0 };
+  const kept = pts.filter((_, idx) => {
+    const ratio = rates[idx] / medRate;
+    return ratio <= rules.prefilterRateFactor && ratio >= 1 / rules.prefilterRateFactor;
+  });
+  if (kept.length >= rules.minSamplesScale) {
+    return { pts: kept, removed: pts.length - kept.length };
+  }
+  return { pts, removed: 0 };
+}
+
+function normalizeAndClampWeights(beta, pts, rules) {
+  if (!beta || !(beta[0] > 0)) return null;
+  const weights = {
+    input: 1,
+    cacheRead: Math.min(rules.maxCacheWeight, Math.max(rules.minCacheWeight, beta[1] / beta[0])),
+    output: Math.min(rules.maxOutputWeight, Math.max(rules.minOutputWeight, beta[2] / beta[0])),
+  };
+  const scaleRefit = fitScaleOnly(pts, weights);
+  return { weights, rate: scaleRefit.rate };
+}
+
 export function fitPoolRegression(samples = [], poolKey = 'gemini') {
   const rules = DEFAULT_SAMPLE_RULES;
   const w0 = DEFAULT_POOL_TOKEN_WEIGHTS[poolKey] || DEFAULT_POOL_TOKEN_WEIGHTS.gemini;
@@ -157,32 +187,35 @@ export function fitPoolRegression(samples = [], poolKey = 'gemini') {
     return { status: 'insufficient', n: valid.length };
   }
 
-  let activePts = valid;
+  const pre = prefilterByMedianRate(valid, w0, rules);
+  const prePts = pre.pts;
+  let activePts = prePts;
   let status = 'scale_only';
   let note = '';
-  let outliers = 0;
+  let nnlsOutliers = 0;
 
-  const scaleFit = fitScaleOnly(valid, w0);
+  const scaleFit = fitScaleOnly(prePts, w0);
   let weights = scaleFit.weights;
   let rate = scaleFit.rate;
 
-  if (valid.length >= rules.minSamplesFull) {
+  if (prePts.length >= rules.minSamplesFull) {
     const beta0 = [scaleFit.k * w0.input, scaleFit.k * w0.cacheRead, scaleFit.k * w0.output];
-    let beta = solveNnls3WithPrior(valid, beta0, rules.priorStrength);
+    const beta = solveNnls3WithPrior(prePts, beta0, rules.priorStrength);
+    const cand = normalizeAndClampWeights(beta, prePts, rules);
 
-    if (beta && beta[0] > 0) {
-      const candWeights = { input: 1, cacheRead: beta[1] / beta[0], output: beta[2] / beta[0] };
-      const candRate = 1 / beta[0];
-      const kept = valid.filter((p) => {
+    if (cand) {
+      const kept = prePts.filter((p) => {
         const pred =
-          (candWeights.input * p.x[0] + candWeights.cacheRead * p.x[1] + candWeights.output * p.x[2]) /
-          candRate;
+          (cand.weights.input * p.x[0] +
+            cand.weights.cacheRead * p.x[1] +
+            cand.weights.output * p.x[2]) /
+          cand.rate;
         const relErr = Math.abs(p.y - pred) / Math.max(pred, 1e-9);
         return relErr <= rules.outlierRelErr;
       });
-      outliers = valid.length - kept.length;
+      nnlsOutliers = prePts.length - kept.length;
 
-      if (outliers > 0 && kept.length >= rules.minSamplesFull) {
+      if (nnlsOutliers > 0 && kept.length >= rules.minSamplesFull) {
         activePts = kept;
         const keptScale = fitScaleOnly(kept, w0);
         const keptBeta0 = [
@@ -191,10 +224,11 @@ export function fitPoolRegression(samples = [], poolKey = 'gemini') {
           keptScale.k * w0.output,
         ];
         const refit = solveNnls3WithPrior(kept, keptBeta0, rules.priorStrength);
-        if (refit && refit[0] > 0) {
+        const refitCand = normalizeAndClampWeights(refit, kept, rules);
+        if (refitCand) {
           status = 'full';
-          weights = { input: 1, cacheRead: refit[1] / refit[0], output: refit[2] / refit[0] };
-          rate = 1 / refit[0];
+          weights = refitCand.weights;
+          rate = refitCand.rate;
         } else {
           status = 'scale_only';
           note = 'degenerate';
@@ -203,8 +237,8 @@ export function fitPoolRegression(samples = [], poolKey = 'gemini') {
         }
       } else {
         status = 'full';
-        weights = candWeights;
-        rate = candRate;
+        weights = cand.weights;
+        rate = cand.rate;
       }
     } else {
       status = 'scale_only';
@@ -229,7 +263,7 @@ export function fitPoolRegression(samples = [], poolKey = 'gemini') {
 
   let sumH5 = 0;
   let sumWk = 0;
-  for (const p of valid) {
+  for (const p of activePts) {
     if (p.dropWeeklyPct != null) {
       sumH5 += p.y;
       sumWk += p.dropWeeklyPct;
@@ -250,7 +284,7 @@ export function fitPoolRegression(samples = [], poolKey = 'gemini') {
     status,
     ...(note ? { note } : {}),
     n: valid.length,
-    outliers,
+    outliers: pre.removed + nnlsOutliers,
     weights: {
       input: round4(weights.input),
       cacheRead: round4(weights.cacheRead),

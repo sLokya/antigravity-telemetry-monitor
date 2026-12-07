@@ -66,7 +66,12 @@ export const DEFAULT_SAMPLE_RULES = Object.freeze({
   driftUpRatio: 1.33,
   driftConsistDown: 0.85,
   driftConsistUp: 1.18,
-  priorStrength: 0.01,
+  priorStrength: 0.3,
+  prefilterRateFactor: 3.5,
+  minCacheWeight: 0.02,
+  maxCacheWeight: 1.5,
+  minOutputWeight: 1.0,
+  maxOutputWeight: 20.0,
   outlierRelErr: 0.6,
 });
 
@@ -107,7 +112,7 @@ export const DEFAULT_TOKEN_WEIGHTS = Object.freeze({
 });
 
 export const DEFAULT_POOL_TOKEN_WEIGHTS = Object.freeze({
-  gemini: Object.freeze({ input: 1.0, cacheRead: 0.1, output: 6.0 }),
+  gemini: Object.freeze({ input: 1.0, cacheRead: 0.25, output: 6.0 }),
   '3p': Object.freeze({ input: 1.25, cacheRead: 0.1, output: 5.0 }),
   codex: Object.freeze({ input: 1.0, cacheRead: 0.1, output: 8.0 }),
 });

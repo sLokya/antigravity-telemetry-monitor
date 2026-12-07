@@ -61,7 +61,8 @@ function buildRegressionReport(sampleState, nowMs, ratesCfg) {
 
     if (
       !baseline &&
-      fit.status === 'full' &&
+      (fit.status === 'full' ||
+        (fit.status === 'scale_only' && fit.n >= DEFAULT_SAMPLE_RULES.minSamplesFull)) &&
       fit.r2 != null &&
       fit.r2 >= DEFAULT_SAMPLE_RULES.autoBaselineMinR2
     ) {

@@ -271,7 +271,15 @@ export function aggregateStepsToTurns({
   // Antigravity: map generatorMetadata steps to transcript USER_INPUT boundaries (or wake turns for subagents)
   const isWakeSource = userTurns.length === 0 && wakeTurns.length > 0;
   const boundaries = userTurns.length > 0 ? userTurns : wakeTurns;
-  const sortedUt = [...boundaries].sort((a, b) => a.stepIndex - b.stepIndex);
+  const dedupedByStep = new Map();
+  for (const b of boundaries) {
+    if (!b || b.stepIndex == null) continue;
+    const prev = dedupedByStep.get(b.stepIndex);
+    if (!prev || (b.createdAtMs || 0) >= (prev.createdAtMs || 0)) {
+      dedupedByStep.set(b.stepIndex, b);
+    }
+  }
+  const sortedUt = Array.from(dedupedByStep.values()).sort((a, b) => a.stepIndex - b.stepIndex);
   if (sortedUt.length === 0) {
     if (steps.length > 0) {
       turns.push(
